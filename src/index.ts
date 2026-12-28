@@ -2,7 +2,7 @@
  * pi-voice: F5 voice dictation for pi.
  *
  * F5 (or /voice-local) toggles recording:
- *   F5 #1 -> wait 20 ms -> ffmpeg avfoundation records 16 kHz mono s16le WAV
+ *   F5 #1 -> ffmpeg avfoundation records 16 kHz mono s16le WAV
  *   F5 #2 -> stop ffmpeg -> run Parakeet ONCE on the finished WAV
  *         -> optional cleanup pass (deepseek-v4.1-flash-1214 on OpenRouter)
  *         -> insert only the final cleaned text into the prompt editor
@@ -17,7 +17,6 @@
  *   PI_VOICE_INPUT=:N         explicit avfoundation input index (skips device list)
  *   PI_VOICE_FFMPEG=<path>    ffmpeg binary (default "ffmpeg")
  *   PI_VOICE_PARAKEET=<path>  parakeet-mlx binary (default ~/.local/bin/parakeet-mlx)
- *   PI_VOICE_START_DELAY_MS   delay before ffmpeg starts (default 20)
  *   PARAKEET_MODEL=<repo>     Parakeet model override (passed to parakeet-mlx)
  */
 
@@ -33,7 +32,6 @@ const PARAKEET_BIN =
   (existsSync(join(HOME, '.local/bin/parakeet-mlx')) ? join(HOME, '.local/bin/parakeet-mlx') : 'parakeet-mlx');
 const FFMPEG_BIN = process.env.PI_VOICE_FFMPEG ?? 'ffmpeg';
 const DEVICE_NAME = process.env.PI_VOICE_DEVICE ?? 'AirPods';
-const START_DELAY_MS = Number(process.env.PI_VOICE_START_DELAY_MS ?? 20) || 0;
 const MAX_RECORD_SECONDS = 120;
 const CLEANUP_ENABLED = process.env.PI_VOICE_CLEANUP !== '0';
 const CLEANUP_PROVIDER = 'openrouter';
@@ -316,7 +314,6 @@ async function startRecording(ctx: ExtensionContext): Promise<void> {
     ctx.ui.notify(`Voice: ${error instanceof Error ? error.message : String(error)}`, 'error');
     return;
   }
-  if (START_DELAY_MS > 0) await delay(START_DELAY_MS);
   const proc = spawn(
     FFMPEG_BIN,
     ['-hide_banner', '-loglevel', 'error', '-f', 'avfoundation', '-i', device, '-ac', '1', '-ar', '16000', '-sample_fmt', 's16', '-flush_packets', '1', '-y', wav],

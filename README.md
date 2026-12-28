@@ -25,7 +25,7 @@ pi install ~/dev/pi-voice
 
 ## Flow
 
-1. F5 waits 20 ms, then starts `ffmpeg avfoundation` recording to a 16 kHz mono s16le WAV.
+1. F5 starts `ffmpeg avfoundation` recording to a 16 kHz mono s16le WAV.
 2. During recording a wave animation is driven by the mic level read from the growing WAV in-process — no speech model runs while recording.
 3. The second F5 stops ffmpeg (`SIGINT`, so the WAV header is finalized), then runs `parakeet-mlx` once on the complete file.
 4. If cleanup is enabled, the raw transcript is cleaned up (filler removal, punctuation, obvious technical-term fixes).
@@ -40,5 +40,4 @@ pi install ~/dev/pi-voice
 | `PI_VOICE_INPUT` | — | Explicit ffmpeg avfoundation input index, e.g. `:1` |
 | `PI_VOICE_FFMPEG` | `ffmpeg` | ffmpeg binary path |
 | `PI_VOICE_PARAKEET` | `~/.local/bin/parakeet-mlx` | parakeet-mlx binary path |
-| `PI_VOICE_START_DELAY_MS` | `20` | Delay before ffmpeg starts |
 | `PARAKEET_MODEL` | `mlx-community/parakeet-tdt-0.6b-v3` | Parakeet model repo |
