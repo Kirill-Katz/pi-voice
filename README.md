@@ -27,7 +27,7 @@ pi install ~/dev/pi-voice
 ## Flow
 
 1. At Pi startup a warm CoreAudio helper (`native/capture.swift`, compiled once to `~/.cache/pi-voice/pi-voice-capture`) initializes an AUHAL input unit and sits idle.
-2. F5 sends `start` to the helper: `AudioOutputUnitStart` begins capturing 16 kHz mono s16le PCM in **~6 ms** (no ffmpeg/AVFoundation cold open). If the helper is unavailable, it falls back to `ffmpeg avfoundation` (~235 ms to first audio).
+2. F5 sends `start` to the helper: `AudioOutputUnitStart` begins capturing 16 kHz mono s16le PCM in **~14 ms** on AirPods (buffer frame size is lowered to 128 frames while active; built-in mic is ~45–55 ms due to hardware start latency). If the helper is unavailable, it falls back to `ffmpeg avfoundation` (~235 ms to first audio).
 3. During recording a wave animation is driven by the captured PCM level in-process — no speech model runs while recording.
 4. The second F5 stops capture, writes the WAV, and runs `parakeet-mlx` once on the complete file.
 5. If cleanup is enabled, the raw transcript is cleaned up (filler removal, punctuation, obvious technical-term fixes).
