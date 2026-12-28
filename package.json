@@ -1,0 +1,15 @@
+{
+  "name": "pi-voice",
+  "version": "0.1.0",
+  "description": "Pi extension: F5 voice dictation — record with ffmpeg, transcribe the finished WAV once with Parakeet, clean up and insert the text",
+  "license": "MIT",
+  "type": "module",
+  "main": "src/index.ts",
+  "keywords": ["pi-package"],
+  "pi": {
+    "extensions": ["./src/index.ts"]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  }
+}
