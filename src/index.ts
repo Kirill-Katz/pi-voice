@@ -424,13 +424,38 @@ async function spawnWarmCapture(): Promise<WarmCapture> {
   return state;
 }
 
+async function primeWarmInput(state: WarmCapture): Promise<void> {
+  // Bluetooth input devices (AirPods) deliver ~0.8 s of zero-filled PCM on
+  // their first start after switching out of A2DP playback. Start and discard
+  // one short capture as soon as the helper is ready so the first real F5
+  // recording begins with actual audio instead of cutting the first words.
+  let resolveSound: (() => void) | undefined;
+  const heard = new Promise<void>((resolve) => {
+    resolveSound = resolve;
+  });
+  state.chunks = null;
+  state.levelSink = (level) => {
+    if (level > 0) resolveSound?.();
+  };
+  try {
+    const ok = await warmStartCapture(state);
+    if (ok) await Promise.race([heard, delay(1500)]);
+  } catch {
+    /* best effort */
+  } finally {
+    state.levelSink = null;
+    await warmStopCapture(state);
+  }
+}
+
 function ensureWarmCapture(): Promise<WarmCapture> {
-  if (warmCapture && !warmCapture.exited) return Promise.resolve(warmCapture);
+  if (warmCapture && !warmCapture.exited) return warmReady ?? Promise.resolve(warmCapture);
   if (warmDisabled) return Promise.reject(new Error('warm capture unavailable'));
   if (!warmReady) {
     warmReady = spawnWarmCapture()
-      .then((state) => {
+      .then(async (state) => {
         warmCapture = state;
+        await primeWarmInput(state);
         return state;
       })
       .catch((error) => {
