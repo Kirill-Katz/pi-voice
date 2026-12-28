@@ -2,28 +2,36 @@
  * pi-voice: F5 voice dictation for pi.
  *
  * F5 (or /voice-local) toggles recording:
- *   F5 #1 -> ffmpeg avfoundation records 16 kHz mono s16le WAV
- *   F5 #2 -> stop ffmpeg -> run Parakeet ONCE on the finished WAV
+ *   F5 #1 -> warm CoreAudio helper (native/capture.swift, AUHAL input unit kept
+ *            initialized and idle between recordings; start is ~6 ms instead of
+ *            the ~200 ms cold ffmpeg/AVFoundation open) writes 16 kHz mono PCM
+ *            (falls back to ffmpeg avfoundation if the helper cannot start)
+ *   F5 #2 -> stop capture -> run Parakeet ONCE on the finished WAV
  *         -> optional cleanup pass (deepseek-v4.1-flash-1214 on OpenRouter)
  *         -> insert only the final cleaned text into the prompt editor
  *
  * The transcript stays in the prompt editor (never auto-submitted).
- * A live mic-level animation is computed in-process from the growing WAV,
- * so no speech model runs until recording has stopped.
+ * A live mic-level animation is driven by the captured PCM, so no speech
+ * model runs until recording has stopped.
+ *
+ * The helper binary is built from native/capture.swift on first prewarm and
+ * cached at ~/.cache/pi-voice/pi-voice-capture.
  *
  * Env knobs:
  *   PI_VOICE_CLEANUP=0        skip the LLM cleanup pass, insert the raw transcript
+ *   PI_VOICE_CAPTURE=ffmpeg   force the ffmpeg avfoundation path (no warm helper)
  *   PI_VOICE_DEVICE=<name>    audio input device name substring (default "AirPods")
- *   PI_VOICE_INPUT=:N         explicit avfoundation input index (skips device list)
+ *   PI_VOICE_INPUT=:N         ffmpeg fallback: explicit avfoundation input index
  *   PI_VOICE_FFMPEG=<path>    ffmpeg binary (default "ffmpeg")
  *   PI_VOICE_PARAKEET=<path>  parakeet-mlx binary (default ~/.local/bin/parakeet-mlx)
  *   PARAKEET_MODEL=<repo>     Parakeet model override (passed to parakeet-mlx)
  */
 
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
-import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, statSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 
 const HOME = process.env.HOME ?? '';
@@ -31,6 +39,8 @@ const PARAKEET_BIN =
   process.env.PI_VOICE_PARAKEET ??
   (existsSync(join(HOME, '.local/bin/parakeet-mlx')) ? join(HOME, '.local/bin/parakeet-mlx') : 'parakeet-mlx');
 const FFMPEG_BIN = process.env.PI_VOICE_FFMPEG ?? 'ffmpeg';
+const CAPTURE_SOURCE = fileURLToPath(new URL('../native/capture.swift', import.meta.url));
+const CAPTURE_BIN = join(HOME, '.cache/pi-voice/pi-voice-capture');
 const DEVICE_NAME = process.env.PI_VOICE_DEVICE ?? 'AirPods';
 const MAX_RECORD_SECONDS = 120;
 const CLEANUP_ENABLED = process.env.PI_VOICE_CLEANUP !== '0';
@@ -53,8 +63,11 @@ const CLEANUP_SYSTEM_PROMPT = [
 ].join('\n');
 
 interface Recording {
+  mode: 'warm' | 'ffmpeg';
   ctx: ExtensionContext;
-  proc: ChildProcess;
+  warm?: WarmCapture;
+  chunks?: Buffer[];
+  proc?: ChildProcess;
   dir: string;
   wav: string;
   timer: ReturnType<typeof setTimeout>;
@@ -63,14 +76,28 @@ interface Recording {
   startedAt: number;
   level: number;
   anim: ReturnType<typeof setInterval> | undefined;
-  dataOffset: number | null;
-  meterOffset: number;
+  dataOffset?: number | null;
+  meterOffset?: number;
+}
+
+interface WarmCapture {
+  proc: ChildProcess;
+  chunks: Buffer[] | null;
+  leftover: Buffer;
+  levelSink: ((level: number) => void) | null;
+  resolveStart: ((ok: boolean) => void) | null;
+  resolveStop: (() => void) | null;
+  lastError: string;
+  exited: boolean;
 }
 
 let activeRecording: Recording | null = null;
 let transcribing = false;
 let processingAnim: ReturnType<typeof setInterval> | undefined;
 let cachedInput: string | undefined;
+let warmCapture: WarmCapture | null = null;
+let warmReady: Promise<WarmCapture> | null = null;
+let warmDisabled = process.env.PI_VOICE_CAPTURE === 'ffmpeg';
 
 const WAVE_CHARS = ' .:-=+*#%@';
 const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -229,7 +256,252 @@ function stopProcess(proc: ChildProcess, graceMs = 2500): Promise<void> {
   });
 }
 
-// ---------- live mic level from the growing WAV ----------
+// ---------- warm CoreAudio capture helper ----------
+
+function pcmToWav(pcm: Buffer, rate = 16000): Buffer {
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0, 'ascii');
+  header.writeUInt32LE(36 + pcm.length, 4);
+  header.write('WAVE', 8, 'ascii');
+  header.write('fmt ', 12, 'ascii');
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(1, 22);
+  header.writeUInt32LE(rate, 24);
+  header.writeUInt32LE(rate * 2, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write('data', 36, 'ascii');
+  header.writeUInt32LE(pcm.length, 40);
+  return Buffer.concat([header, pcm]);
+}
+
+function captureBinaryIsStale(): boolean {
+  if (!existsSync(CAPTURE_BIN)) return true;
+  if (!existsSync(CAPTURE_SOURCE)) return false;
+  try {
+    return statSync(CAPTURE_SOURCE).mtimeMs > statSync(CAPTURE_BIN).mtimeMs;
+  } catch {
+    return false;
+  }
+}
+
+async function ensureCaptureBinary(): Promise<string> {
+  if (!existsSync(CAPTURE_SOURCE)) throw new Error('capture.swift missing');
+  if (captureBinaryIsStale()) {
+    mkdirSync(dirname(CAPTURE_BIN), { recursive: true });
+    const result = await run('swiftc', ['-O', CAPTURE_SOURCE, '-o', CAPTURE_BIN], 120_000);
+    if (result.code !== 0 || !existsSync(CAPTURE_BIN)) {
+      throw new Error(`swiftc failed: ${(result.stderr || result.stdout).trim().slice(0, 200)}`);
+    }
+  }
+  return CAPTURE_BIN;
+}
+
+function sendHelperLine(state: WarmCapture, line: string): void {
+  try {
+    state.proc.stdin?.write(`${line}\n`);
+  } catch {
+    /* helper already gone */
+  }
+}
+
+async function spawnWarmCapture(): Promise<WarmCapture> {
+  const binary = await ensureCaptureBinary();
+  const proc = spawn(binary, ['--device', DEVICE_NAME], { env: CHILD_ENV, stdio: ['pipe', 'pipe', 'pipe'] });
+  const state: WarmCapture = {
+    proc,
+    chunks: null,
+    leftover: Buffer.alloc(0),
+    levelSink: null,
+    resolveStart: null,
+    resolveStop: null,
+    lastError: '',
+    exited: false,
+  };
+
+  let markReady: (() => void) | undefined;
+  let failReady: ((error: Error) => void) | undefined;
+  const readyPromise = new Promise<void>((resolve, reject) => {
+    markReady = resolve;
+    failReady = reject;
+  });
+
+  let stderrBuffer = '';
+  const handleStatus = (rawLine: string) => {
+    const line = rawLine.trim();
+    if (!line) return;
+    if (line === 'READY') {
+      markReady?.();
+      markReady = undefined;
+      failReady = undefined;
+      return;
+    }
+    if (line === 'STARTED') {
+      const resolve = state.resolveStart;
+      state.resolveStart = null;
+      resolve?.(true);
+      return;
+    }
+    if (line === 'STOPPED') {
+      const resolve = state.resolveStop;
+      state.resolveStop = null;
+      resolve?.();
+      return;
+    }
+    if (line.startsWith('ERROR')) state.lastError = line;
+  };
+
+  proc.stderr?.on('data', (chunk) => {
+    stderrBuffer += String(chunk);
+    let index: number;
+    while ((index = stderrBuffer.indexOf('\n')) >= 0) {
+      const line = stderrBuffer.slice(0, index);
+      stderrBuffer = stderrBuffer.slice(index + 1);
+      handleStatus(line);
+    }
+  });
+
+  proc.stdout?.on('data', (chunk: Buffer) => {
+    const data = state.leftover.length ? Buffer.concat([state.leftover, chunk]) : chunk;
+    const usable = data.length - (data.length % 2);
+    state.leftover = usable === data.length ? Buffer.alloc(0) : Buffer.from(data.subarray(usable));
+    if (usable === 0) return;
+    const pcm = data.subarray(0, usable);
+    if (state.levelSink) {
+      let sum = 0;
+      const count = usable / 2;
+      for (let i = 0; i < usable; i += 2) {
+        const v = pcm.readInt16LE(i) / 32768;
+        sum += v * v;
+      }
+      state.levelSink(Math.min(1, Math.sqrt(sum / count) * 14));
+    }
+    if (state.chunks) state.chunks.push(Buffer.from(pcm));
+  });
+
+  proc.on('error', (error) => {
+    state.lastError = error.message;
+    failReady?.(error);
+    markReady = undefined;
+    failReady = undefined;
+    state.resolveStart?.(false);
+    state.resolveStart = null;
+    state.resolveStop?.();
+    state.resolveStop = null;
+  });
+
+  proc.on('close', () => {
+    state.exited = true;
+    if (warmCapture === state) {
+      warmCapture = null;
+      warmReady = null;
+    }
+    failReady?.(new Error(state.lastError || 'capture helper exited before READY'));
+    markReady = undefined;
+    failReady = undefined;
+    state.resolveStart?.(false);
+    state.resolveStart = null;
+    state.resolveStop?.();
+    state.resolveStop = null;
+    const rec = activeRecording;
+    if (rec && rec.mode === 'warm' && rec.warm === state) {
+      // Helper died mid-recording: salvage whatever PCM was captured.
+      void stopAndTranscribe(rec.ctx).catch(() => {});
+    }
+  });
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    readyPromise,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('capture helper READY timeout')), 4000);
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+  if (state.exited) throw new Error(state.lastError || 'capture helper exited');
+  return state;
+}
+
+function ensureWarmCapture(): Promise<WarmCapture> {
+  if (warmCapture && !warmCapture.exited) return Promise.resolve(warmCapture);
+  if (warmDisabled) return Promise.reject(new Error('warm capture unavailable'));
+  if (!warmReady) {
+    warmReady = spawnWarmCapture()
+      .then((state) => {
+        warmCapture = state;
+        return state;
+      })
+      .catch((error) => {
+        warmReady = null;
+        warmDisabled = true;
+        throw error;
+      });
+  }
+  return warmReady;
+}
+
+function prewarmCapture(): void {
+  if (process.platform !== 'darwin' || warmDisabled) return;
+  void ensureWarmCapture().catch(() => {
+    /* fall back to ffmpeg on F5 */
+  });
+}
+
+function warmStartCapture(state: WarmCapture): Promise<boolean> {
+  if (state.exited) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      state.resolveStart = null;
+      resolve(ok);
+    };
+    state.resolveStart = finish;
+    timer = setTimeout(() => finish(false), 1500);
+    sendHelperLine(state, 'start');
+  });
+}
+
+function warmStopCapture(state: WarmCapture): Promise<void> {
+  if (state.exited) return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      state.resolveStop = null;
+      resolve();
+    };
+    state.resolveStop = finish;
+    timer = setTimeout(finish, 800);
+    sendHelperLine(state, 'stop');
+  });
+}
+
+function shutdownWarmCapture(): void {
+  const state = warmCapture;
+  warmCapture = null;
+  warmReady = null;
+  if (!state || state.exited) return;
+  sendHelperLine(state, 'quit');
+  const proc = state.proc;
+  setTimeout(() => {
+    try {
+      if (proc.exitCode === null) proc.kill('SIGTERM');
+    } catch {
+      /* ignore */
+    }
+  }, 300).unref?.();
+}
+
+// ---------- live mic level from the growing ffmpeg WAV ----------
 
 function findDataOffset(path: string): number | null {
   try {
@@ -253,12 +525,13 @@ function updateLevelFromWav(rec: Recording): void {
   } catch {
     return;
   }
-  if (size <= rec.meterOffset) return;
-  if (rec.dataOffset === null) {
+  const meterOffset = rec.meterOffset ?? 0;
+  if (size <= meterOffset) return;
+  if (rec.dataOffset == null) {
     rec.dataOffset = findDataOffset(rec.wav);
-    if (rec.dataOffset === null) return;
+    if (rec.dataOffset == null) return;
   }
-  const start = Math.max(rec.meterOffset, rec.dataOffset);
+  const start = Math.max(meterOffset, rec.dataOffset);
   if (size <= start) return;
   const length = Math.min(size - start, 64 * 1024);
   const buffer = Buffer.alloc(length);
@@ -279,14 +552,67 @@ function updateLevelFromWav(rec: Recording): void {
     const v = buffer.readInt16LE(i) / 32768;
     sum += v * v;
   }
-  const rms = Math.sqrt(sum / count);
-  rec.level = Math.max(0, Math.min(1, rms * 14));
+  rec.level = Math.max(0, Math.min(1, Math.sqrt(sum / count) * 14));
 }
 
 // ---------- record / stop / transcribe ----------
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function startWarmRecording(
+  ctx: ExtensionContext,
+  baseText: string,
+  sep: string,
+  dir: string,
+  wav: string,
+): Promise<boolean> {
+  if (process.platform !== 'darwin' || warmDisabled) return false;
+  let state: WarmCapture;
+  try {
+    state = await ensureWarmCapture();
+  } catch {
+    return false;
+  }
+  const chunks: Buffer[] = [];
+  state.chunks = chunks;
+  state.leftover = Buffer.alloc(0);
+  const timer = setTimeout(() => {
+    void stopAndTranscribe(ctx);
+  }, MAX_RECORD_SECONDS * 1000);
+  const rec: Recording = {
+    mode: 'warm',
+    ctx,
+    warm: state,
+    chunks,
+    dir,
+    wav,
+    timer,
+    baseText,
+    sep,
+    startedAt: Date.now(),
+    level: 0,
+    anim: undefined,
+  };
+  state.levelSink = (level) => {
+    if (activeRecording === rec) rec.level = level;
+  };
+  const ok = await warmStartCapture(state);
+  if (!ok) {
+    clearTimeout(timer);
+    if (state.chunks === chunks) state.chunks = null;
+    state.levelSink = null;
+    return false;
+  }
+  rec.startedAt = Date.now();
+  activeRecording = rec;
+  ctx.ui.setStatus('voice', '● recording — F5 to stop');
+  const paint = () => ctx.ui.setWidget('voice-recording', recordingWidgetLines(Date.now() - rec.startedAt, rec.level));
+  paint();
+  rec.anim = setInterval(paint, 100);
+  ctx.ui.notify('Voice: recording… (F5 or /voice-local to stop)', 'info');
+  return true;
 }
 
 async function startRecording(ctx: ExtensionContext): Promise<void> {
@@ -302,6 +628,8 @@ async function startRecording(ctx: ExtensionContext): Promise<void> {
   const sep = baseText.length > 0 && !/\s$/.test(baseText) ? ' ' : '';
   const dir = mkdtempSync(join(tmpdir(), 'pi-voice-'));
   const wav = join(dir, 'rec.wav');
+  if (await startWarmRecording(ctx, baseText, sep, dir, wav)) return;
+  // Fallback: cold ffmpeg avfoundation capture.
   let device: string;
   try {
     device = await resolveInputArgument();
@@ -327,6 +655,7 @@ async function startRecording(ctx: ExtensionContext): Promise<void> {
     void stopAndTranscribe(ctx);
   }, MAX_RECORD_SECONDS * 1000);
   const rec: Recording = {
+    mode: 'ffmpeg',
     ctx,
     proc,
     dir,
@@ -392,7 +721,18 @@ async function stopAndTranscribe(ctx: ExtensionContext): Promise<void> {
   paintProcessing();
   processingAnim = setInterval(paintProcessing, 100);
   try {
-    await stopProcess(rec.proc);
+    if (rec.mode === 'warm') {
+      const state = rec.warm;
+      if (state) {
+        await warmStopCapture(state);
+        state.chunks = null;
+        state.levelSink = null;
+      }
+      const chunks = rec.chunks ?? [];
+      writeFileSync(rec.wav, pcmToWav(Buffer.concat(chunks)));
+    } else {
+      if (rec.proc) await stopProcess(rec.proc);
+    }
     let size = 0;
     try {
       size = statSync(rec.wav).size;
@@ -437,6 +777,7 @@ async function stopAndTranscribe(ctx: ExtensionContext): Promise<void> {
 }
 
 export default function (pi: ExtensionAPI) {
+  prewarmCapture();
   const toggle = async (ctx: ExtensionContext) => {
     if (activeRecording) await stopAndTranscribe(ctx);
     else await startRecording(ctx);
@@ -457,6 +798,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on('session_shutdown', async (_event, ctx) => {
+    shutdownWarmCapture();
     if (processingAnim) {
       clearInterval(processingAnim);
       processingAnim = undefined;
@@ -467,7 +809,15 @@ export default function (pi: ExtensionAPI) {
       activeRecording = null;
       clearTimeout(rec.timer);
       stopRecordingWidget(ctx, rec);
-      await stopProcess(rec.proc);
+      if (rec.mode === 'warm') {
+        if (rec.warm) {
+          rec.warm.chunks = null;
+          rec.warm.levelSink = null;
+          sendHelperLine(rec.warm, 'stop');
+        }
+      } else if (rec.proc) {
+        await stopProcess(rec.proc);
+      }
       try {
         rmSync(rec.dir, { recursive: true, force: true });
       } catch {
