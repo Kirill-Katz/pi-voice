@@ -2,7 +2,7 @@
 
 Voice dictation for [pi](https://pi.dev) on macOS.
 
-Press **F5** (or run `/voice-local`) to start recording, press **F5** again to stop. The finished WAV is transcribed once with local Parakeet (MLX), optionally cleaned up by an LLM pass, and the final text is inserted into the prompt editor (never auto-submitted).
+Press **Ctrl+Shift+D** (or run `/voice-local`) to start recording, press **Ctrl+Shift+D** again to stop. The finished WAV is transcribed once with local Parakeet (MLX), optionally cleaned up by an LLM pass, and the final text is inserted into the prompt editor (never auto-submitted).
 
 ## Requirements
 
@@ -26,10 +26,10 @@ pi install ~/dev/pi-voice
 
 ## Flow
 
-1. At Pi startup a warm CoreAudio helper (`native/capture.swift`, compiled once to `~/.cache/pi-voice/pi-voice-capture`) initializes an AUHAL input unit and sits idle. It then runs one short, discarded prime capture: AirPods deliver ~0.85 s of zero-filled PCM on their first start after A2DP playback while switching to HFP input, so priming once at startup keeps the first real F5 recording from cutting the first words.
-2. F5 sends `start` to the helper: `AudioOutputUnitStart` begins capturing real 16 kHz mono s16le audio in **~14–24 ms** on primed AirPods (buffer frame size is lowered to 128 frames while active; built-in mic is ~45–55 ms due to hardware start latency). If the helper is unavailable, it falls back to `ffmpeg avfoundation` (~235 ms to first audio).
+1. At Pi startup a warm CoreAudio helper (`native/capture.swift`, compiled once to `~/.cache/pi-voice/pi-voice-capture`) initializes an AUHAL input unit and sits idle. It then runs one short, discarded prime capture: AirPods deliver ~0.85 s of zero-filled PCM on their first start after A2DP playback while switching to HFP input, so priming once at startup keeps the first real Ctrl+Shift+D recording from cutting the first words.
+2. Ctrl+Shift+D sends `start` to the helper: `AudioOutputUnitStart` begins capturing real 16 kHz mono s16le audio in **~14–24 ms** on primed AirPods (buffer frame size is lowered to 128 frames while active; built-in mic is ~45–55 ms due to hardware start latency). If the helper is unavailable, it falls back to `ffmpeg avfoundation` (~235 ms to first audio).
 3. During recording a wave animation is driven by the captured PCM level in-process — no speech model runs while recording.
-4. The second F5 stops capture, writes the WAV, and runs `parakeet-mlx` once on the complete file.
+4. The second Ctrl+Shift+D stops capture, writes the WAV, and runs `parakeet-mlx` once on the complete file.
 5. If cleanup is enabled, the raw transcript is cleaned up (filler removal, punctuation, obvious technical-term fixes).
 6. Only the final text is inserted into the prompt editor.
 

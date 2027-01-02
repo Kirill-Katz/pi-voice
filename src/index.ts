@@ -1,12 +1,12 @@
 /**
- * pi-voice: F5 voice dictation for pi.
+ * pi-voice: Ctrl+Shift+D voice dictation for pi.
  *
- * F5 (or /voice-local) toggles recording:
- *   F5 #1 -> warm CoreAudio helper (native/capture.swift, AUHAL input unit kept
+ * Ctrl+Shift+D (or /voice-local) toggles recording:
+ *   Ctrl+Shift+D #1 -> warm CoreAudio helper (native/capture.swift, AUHAL input unit kept
  *            initialized and idle between recordings; start is ~6 ms instead of
  *            the ~200 ms cold ffmpeg/AVFoundation open) writes 16 kHz mono PCM
  *            (falls back to ffmpeg avfoundation if the helper cannot start)
- *   F5 #2 -> stop capture -> run Parakeet ONCE on the finished WAV
+ *   Ctrl+Shift+D #2 -> stop capture -> run Parakeet ONCE on the finished WAV
  *         -> optional cleanup pass (deepseek-v4.1-flash-1214 on OpenRouter)
  *         -> insert only the final cleaned text into the prompt editor
  *
@@ -116,7 +116,7 @@ function recordingWidgetLines(elapsedMs: number, micLevel: number): string[] {
     const level = Math.min(1, (v * 0.65 + v2 * 0.35) * gain);
     wave += WAVE_CHARS[Math.min(WAVE_CHARS.length - 1, Math.floor(level * (WAVE_CHARS.length - 1)))];
   }
-  return [`* REC ${time}   F5 to stop`, `[ ${wave} ]`];
+  return [`* REC ${time}   Ctrl+Shift+D to stop`, `[ ${wave} ]`];
 }
 
 function stopRecordingWidget(ctx: ExtensionContext, rec: Recording): void {
@@ -427,7 +427,7 @@ async function spawnWarmCapture(): Promise<WarmCapture> {
 async function primeWarmInput(state: WarmCapture): Promise<void> {
   // Bluetooth input devices (AirPods) deliver ~0.8 s of zero-filled PCM on
   // their first start after switching out of A2DP playback. Start and discard
-  // one short capture as soon as the helper is ready so the first real F5
+  // one short capture as soon as the helper is ready so the first real Ctrl+Shift+D
   // recording begins with actual audio instead of cutting the first words.
   let resolveSound: (() => void) | undefined;
   const heard = new Promise<void>((resolve) => {
@@ -470,7 +470,7 @@ function ensureWarmCapture(): Promise<WarmCapture> {
 function prewarmCapture(): void {
   if (process.platform !== 'darwin' || warmDisabled) return;
   void ensureWarmCapture().catch(() => {
-    /* fall back to ffmpeg on F5 */
+    /* fall back to ffmpeg on Ctrl+Shift+D */
   });
 }
 
@@ -632,11 +632,11 @@ async function startWarmRecording(
   }
   rec.startedAt = Date.now();
   activeRecording = rec;
-  ctx.ui.setStatus('voice', '● recording — F5 to stop');
+  ctx.ui.setStatus('voice', '● recording — Ctrl+Shift+D to stop');
   const paint = () => ctx.ui.setWidget('voice-recording', recordingWidgetLines(Date.now() - rec.startedAt, rec.level));
   paint();
   rec.anim = setInterval(paint, 100);
-  ctx.ui.notify('Voice: recording… (F5 or /voice-local to stop)', 'info');
+  ctx.ui.notify('Voice: recording… (Ctrl+Shift+D or /voice-local to stop)', 'info');
   return true;
 }
 
@@ -695,7 +695,7 @@ async function startRecording(ctx: ExtensionContext): Promise<void> {
     meterOffset: 0,
   };
   activeRecording = rec;
-  ctx.ui.setStatus('voice', '● recording — F5 to stop');
+  ctx.ui.setStatus('voice', '● recording — Ctrl+Shift+D to stop');
   const paint = () => {
     updateLevelFromWav(rec);
     if (activeRecording === rec) ctx.ui.setWidget('voice-recording', recordingWidgetLines(Date.now() - rec.startedAt, rec.level));
@@ -718,7 +718,7 @@ async function startRecording(ctx: ExtensionContext): Promise<void> {
     return;
   }
   if (activeRecording === rec) {
-    ctx.ui.notify('Voice: recording… (F5 or /voice-local to stop)', 'info');
+    ctx.ui.notify('Voice: recording… (Ctrl+Shift+D or /voice-local to stop)', 'info');
   }
 }
 
@@ -801,12 +801,45 @@ async function stopAndTranscribe(ctx: ExtensionContext): Promise<void> {
   }
 }
 
+// Pi's TUI handles Shift+Ctrl+D as its global /debug shortcut before extension
+// shortcuts reach the editor, so a registered ctrl+shift+d shortcut never fires
+// there. Intercept the raw key sequence before the TUI sees it; the sequence
+// encodings mirror Pi's matchesKey() checks for shift+ctrl+d.
+function matchesCtrlShiftD(data: string): boolean {
+  let match = /^\x1b\[(\d+)(?::(\d*))?(?::(\d+))?(?:;(\d+))?(?::(\d+))?u$/.exec(data);
+  if (match) {
+    const codepoint = Number(match[1]);
+    const modifier = (match[4] ? Number(match[4]) : 1) - 1;
+    const eventType = match[5] ? Number(match[5]) : 1;
+    if (eventType === 3) return false;
+    const effectiveModifier = modifier & ~(64 + 128);
+    return (codepoint === 100 || codepoint === 68) && effectiveModifier === 1 + 4;
+  }
+  match = /^\x1b\[27;(\d+);(\d+)~$/.exec(data);
+  if (match) {
+    const codepoint = Number(match[2]);
+    const modifier = Number(match[1]) - 1;
+    return (codepoint === 100 || codepoint === 68) && modifier === 1 + 4;
+  }
+  return false;
+}
+
 export default function (pi: ExtensionAPI) {
   prewarmCapture();
   const toggle = async (ctx: ExtensionContext) => {
     if (activeRecording) await stopAndTranscribe(ctx);
     else await startRecording(ctx);
   };
+  let stopTerminalInput: (() => void) | undefined;
+
+  pi.on('session_start', (_event, ctx) => {
+    stopTerminalInput?.();
+    stopTerminalInput = ctx.ui.onTerminalInput((data) => {
+      if (!matchesCtrlShiftD(data)) return undefined;
+      void toggle(ctx);
+      return { consume: true };
+    });
+  });
 
   pi.registerCommand('voice-local', {
     description: 'Toggle local dictation: record, then insert the cleaned transcript on stop',
@@ -815,14 +848,16 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
-  pi.registerShortcut('f5', {
-    description: 'Toggle local Parakeet dictation (fn+F5 on Mac)',
+  pi.registerShortcut('ctrl+shift+d', {
+    description: 'Toggle local Parakeet dictation (Ctrl+Shift+D)',
     handler: async (ctx) => {
       await toggle(ctx);
     },
   });
 
   pi.on('session_shutdown', async (_event, ctx) => {
+    stopTerminalInput?.();
+    stopTerminalInput = undefined;
     shutdownWarmCapture();
     if (processingAnim) {
       clearInterval(processingAnim);
